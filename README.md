@@ -1,5 +1,7 @@
 # miniraft
 
+[![CI](https://github.com/ErenYeager1836/miniraft/actions/workflows/ci.yml/badge.svg)](https://github.com/ErenYeager1836/miniraft/actions/workflows/ci.yml)
+
 A from-scratch Go implementation of the core [Raft consensus algorithm](https://raft.github.io/raft.pdf)
 ("In Search of an Understandable Consensus Algorithm", Ongaro & Ousterhout),
 built as a portfolio project: leader election, log replication, and the
