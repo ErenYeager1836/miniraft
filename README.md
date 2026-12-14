@@ -28,7 +28,9 @@ safety rules that make it hold together:
   conflicting follower suffixes, and a fast log-backtracking extension
   (`ConflictTerm`/`ConflictIndex` in `AppendEntriesReply`) so a leader
   can recover a far-behind follower in one round trip instead of one
-  entry at a time.
+  entry at a time. Each follower has its own replicator goroutine, which
+  sends as soon as a command is submitted or the commit index moves
+  (not only on the heartbeat tick).
 - **Commit rule** (§5.3/§5.4.2): an entry is committed once stored on a
   majority *and* it was created in the leader's current term — entries
   from earlier terms are never committed by counting replicas directly
@@ -152,7 +154,13 @@ it's durable and won't be overwritten.
 go test ./...                          # functional
 go test ./... -race                    # with the race detector (matters a lot here)
 go test ./... -race -count=20 -run Test...  # flakiness check on a specific test
+go test ./raft -run TestChaos -race -count=10   # more random fault schedules
+go test ./raft -run XXX -bench CommitLatency     # Submit-to-apply latency
 ```
+
+`BenchmarkCommitLatency` (3 nodes, 1-10ms simulated link delay) went from
+75ms per command, when entries were only sent on the 75ms heartbeat, to
+17ms with per-peer replicators.
 
 The suite (`raft/*_test.go`) covers, specifically:
 
@@ -174,6 +182,17 @@ The suite (`raft/*_test.go`) covers, specifically:
 - **`TestPersistenceAcrossRestart`** / **`TestPersistenceSurvivesLeaderCrash`** —
   `currentTerm`/`votedFor`/`log` survive a simulated crash+restart
   exactly, and the restarted server rejoins and keeps working.
+- **`TestFollowerCommitIgnoresUnverifiedSuffix`** — Figure 2's last
+  receiver rule: a follower commits only up to the last entry the
+  leader's RPC actually verified, never a stale entry past it. (This
+  caught a real bug; see `DESIGN.md`.)
+- **`TestChaos`** — 5 nodes under a seeded random schedule of crashes,
+  restarts, partitions, 10% packet loss and client submits, then checks
+  election safety (sampled throughout), log matching, state machine
+  safety, leader completeness, and that the cluster recovers and
+  commits once faults stop. The seed is printed on every run; replay a
+  failure with `MINIRAFT_CHAOS_SEED=<seed>`, and lengthen the run with
+  `MINIRAFT_CHAOS_DURATION=60s`.
 - **`TestNetworkPartitionSplitBrain`** — the headline safety test: a
   5-node cluster is split so the old leader ends up in a minority
   partition; the majority independently elects a new leader and
@@ -182,8 +201,8 @@ The suite (`raft/*_test.go`) covers, specifically:
   cluster converges on one leader with no two servers ever reporting
   leadership in the same term.
 
-Tests communicate exclusively through the real `Network`/RPC path (no
-shortcuts that call into a peer's methods directly), and a background
+Apart from two RPC-handler unit tests, tests communicate only through
+the real `Network`/RPC path, and a background
 "drain" goroutine per server checks, for the lifetime of every test,
 that no server ever applies two different commands at the same log
 index — the one property whose violation would mean actual data
