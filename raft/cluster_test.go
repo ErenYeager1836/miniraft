@@ -14,7 +14,7 @@ import (
 // cluster-config helpers used by MIT 6.824/6.5840's Raft lab, but
 // written from scratch for this project.
 type testCluster struct {
-	t   *testing.T
+	t   testing.TB
 	n   int
 	net *Network
 
@@ -26,7 +26,7 @@ type testCluster struct {
 	applied []map[int]LogEntry // per-server: index -> entry it applied
 }
 
-func newTestCluster(t *testing.T, n int) *testCluster {
+func newTestCluster(t testing.TB, n int) *testCluster {
 	c := &testCluster{
 		t:          t,
 		n:          n,

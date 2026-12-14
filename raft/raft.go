@@ -51,6 +51,12 @@ type Raft struct {
 	// --- Volatile state on leaders, reinitialized after every election ---
 	nextIndex  map[int]int
 	matchIndex map[int]int
+	// kick holds one channel per peer, buffered to size 1. Sending on it
+	// (without blocking) asks that peer's replicator goroutine to send an
+	// AppendEntries as soon as it is free. Several kicks while an RPC is
+	// in flight collapse into one, so a burst of Submits costs one RPC
+	// per peer, not one per command.
+	kick map[int]chan struct{}
 
 	dead int32 // set via atomic; true once Kill has been called
 
@@ -175,6 +181,7 @@ func (rf *Raft) Submit(command interface{}) (index, term int, isLeader bool) {
 	term = rf.currentTerm
 	rf.log = append(rf.log, LogEntry{Term: term, Index: index, Command: command})
 	rf.persistLocked()
+	rf.kickPeersLocked() // replicate now instead of waiting for the next heartbeat
 	return index, term, true
 }
 
@@ -278,12 +285,30 @@ func (rf *Raft) becomeLeaderLocked() {
 	}
 	rf.role = Leader
 	last := rf.lastLogIndexLocked()
+	term := rf.currentTerm
+	stop := make(chan struct{})
+	rf.kick = make(map[int]chan struct{})
 	for _, p := range rf.peers {
 		rf.nextIndex[p] = last + 1
 		rf.matchIndex[p] = 0
+		if p != rf.id {
+			ch := make(chan struct{}, 1)
+			rf.kick[p] = ch
+			go rf.replicator(term, p, ch, stop)
+		}
 	}
-	term := rf.currentTerm
-	go rf.heartbeatLoop(term)
+	go rf.heartbeatLoop(term, stop)
+}
+
+// kickPeersLocked wakes every peer's replicator without blocking.
+// Caller holds rf.mu and must be the leader.
+func (rf *Raft) kickPeersLocked() {
+	for _, ch := range rf.kick {
+		select {
+		case ch <- struct{}{}:
+		default: // a kick is already pending; it will pick up this change too
+		}
+	}
 }
 
 // becomeFollowerLocked reverts to Follower and adopts term as the new
@@ -417,23 +442,23 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 // ---- leader: heartbeats & replication ----
 
-func (rf *Raft) heartbeatLoop(term int) {
+// heartbeatLoop kicks every replicator once per heartbeatInterval, so a
+// follower hears from the leader at least that often even when there is
+// nothing new to send. When this server stops being leader of term, it
+// closes stop, which ends that term's replicators.
+func (rf *Raft) heartbeatLoop(term int, stop chan struct{}) {
+	defer close(stop)
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 	for {
 		rf.mu.Lock()
 		stillLeader := !rf.killed() && rf.role == Leader && rf.currentTerm == term
-		peers := append([]int(nil), rf.peers...)
+		if stillLeader {
+			rf.kickPeersLocked()
+		}
 		rf.mu.Unlock()
 		if !stillLeader {
 			return
-		}
-
-		for _, p := range peers {
-			if p == rf.id {
-				continue
-			}
-			go rf.replicateToPeer(term, p)
 		}
 
 		select {
@@ -444,16 +469,35 @@ func (rf *Raft) heartbeatLoop(term int) {
 	}
 }
 
+// replicator owns all AppendEntries traffic from this leader to one peer
+// for one term. It sends one RPC at a time: whenever it is kicked (by a
+// heartbeat tick, a Submit, or the commit index advancing), and again
+// straight away after a rejected RPC moved nextIndex back.
+func (rf *Raft) replicator(term, peer int, kick <-chan struct{}, stop <-chan struct{}) {
+	for {
+		select {
+		case <-rf.doneCh:
+			return
+		case <-stop:
+			return
+		case <-kick:
+		}
+		for rf.replicateToPeer(term, peer) {
+		}
+	}
+}
+
 // replicateToPeer sends one AppendEntries RPC to peer carrying whatever
 // log suffix peer is believed to be missing (or none, for a pure
 // heartbeat), and processes the reply: advancing matchIndex/nextIndex
 // and the commit index on success, or backtracking nextIndex on
-// failure.
-func (rf *Raft) replicateToPeer(term, peer int) {
+// failure. It returns true when the peer rejected the RPC and nextIndex
+// moved back, meaning another attempt should be sent right away.
+func (rf *Raft) replicateToPeer(term, peer int) (retry bool) {
 	rf.mu.Lock()
 	if rf.killed() || rf.role != Leader || rf.currentTerm != term {
 		rf.mu.Unlock()
-		return
+		return false
 	}
 	nextIdx := rf.nextIndex[peer]
 	if nextIdx < 1 {
@@ -482,21 +526,21 @@ func (rf *Raft) replicateToPeer(term, peer int) {
 
 	reply, ok := rf.net.SendAppendEntries(rf.id, peer, &args)
 	if !ok {
-		return
+		return false // dropped or unreachable; the next heartbeat retries
 	}
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
 	if rf.killed() {
-		return
+		return false
 	}
 	if reply.Term > rf.currentTerm {
 		rf.becomeFollowerLocked(reply.Term)
-		return
+		return false
 	}
 	if rf.role != Leader || rf.currentTerm != term {
-		return // stale reply; we're no longer leader of the term that sent it
+		return false // stale reply; we're no longer leader of the term that sent it
 	}
 
 	if reply.Success {
@@ -508,7 +552,7 @@ func (rf *Raft) replicateToPeer(term, peer int) {
 			rf.nextIndex[peer] = newMatch + 1
 		}
 		rf.advanceCommitIndexLocked()
-		return
+		return false
 	}
 
 	if reply.ConflictTerm == -1 {
@@ -530,6 +574,7 @@ func (rf *Raft) replicateToPeer(term, peer int) {
 	if rf.nextIndex[peer] < 1 {
 		rf.nextIndex[peer] = 1
 	}
+	return true
 }
 
 // advanceCommitIndexLocked implements the §5.3/5.4.2 commit rule: an
@@ -554,7 +599,8 @@ func (rf *Raft) advanceCommitIndexLocked() {
 		if count >= majority {
 			rf.commitIndex = n
 			rf.applyCond.Signal()
-			return // everything <= n is implied committed too; apply loop walks forward from lastApplied
+			rf.kickPeersLocked() // tell followers now, so they apply without waiting a heartbeat
+			return               // everything <= n is implied committed too; apply loop walks forward from lastApplied
 		}
 	}
 }
