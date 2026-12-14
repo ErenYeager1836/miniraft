@@ -398,10 +398,15 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.persistLocked()
 	reply.Success = true
 
+	// Figure 2: commitIndex = min(leaderCommit, index of last new entry).
+	// Only the prefix up to PrevLogIndex+len(Entries) is known to match
+	// the leader's log. Anything after it may be a stale entry from an
+	// older term that this RPC never checked, so it must not be
+	// committed even if our log happens to be long enough.
 	if args.LeaderCommit > rf.commitIndex {
 		newCommit := args.LeaderCommit
-		if last := rf.lastLogIndexLocked(); newCommit > last {
-			newCommit = last
+		if lastNew := args.PrevLogIndex + len(args.Entries); newCommit > lastNew {
+			newCommit = lastNew
 		}
 		if newCommit > rf.commitIndex {
 			rf.commitIndex = newCommit
