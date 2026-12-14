@@ -1,27 +1,18 @@
 # miniraft: design notes
 
-This is a retrospective design doc. `README.md` already documents what's
-implemented, what isn't, and exactly which paper sections map to which
-code — this doc instead explains the reasoning behind the choices visible
-in `raft/*.go` and what the git history (`ecc46bc` through `e81aa24`)
-actually shows about how this was built.
+This doc explains the reasoning behind the choices in `raft/*.go`.
+`README.md` covers what is implemented, what is not, and which paper
+sections map to which code.
 
 ## Problem statement
 
-The goal was a correct, from-scratch implementation of core Raft (leader
-election, log replication, persistence — Figure 2 of the Raft paper) in
-Go, built and verified the way distributed-systems code actually has to
-be verified: not by reading the paper and writing code that looks right,
-but by running it under `-race` against a simulated unreliable network
-that can drop, delay, disconnect, and partition nodes, and checking
-safety properties that would catch real data corruption (not just failed
-assertions). The git history makes the ordering of priorities explicit:
-`9d083b5` ("Remove toy scaffold, rebuild module for a real Raft
-implementation") shows this wasn't an incremental cleanup of a prototype
-— at some point an earlier, presumably simplified or incorrect attempt
-was discarded outright in favor of building the real thing from the RPC
-types and persistence seam upward (`f0468b1`, then the network transport
-`945a712`, then the actual consensus module `839bfda`).
+The goal is a correct, from-scratch implementation of core Raft (leader
+election, log replication, persistence: Figure 2 of the Raft paper) in
+Go, verified the way distributed-systems code has to be verified: not by
+reading the paper and writing code that looks right, but by running it
+under `-race` against a simulated network that drops, delays,
+disconnects and partitions nodes, and checking the safety properties
+whose violation would mean real data corruption.
 
 ## Key design decisions and alternatives considered
 
@@ -99,6 +90,26 @@ demonstrating — the interesting correctness property (committed entries
 never get lost or overwritten) is identical either way, so there was no
 tradeoff in skipping the slower, simpler version.
 
+### One replicator goroutine per peer, kicked on demand
+
+The leader runs one `replicator` goroutine per follower for each term it
+leads. A replicator sends one `AppendEntries` at a time, and it wakes
+when it is *kicked*: by the heartbeat ticker, by `Submit`, by the commit
+index advancing, or by its own rejected RPC (so log backtracking does not
+wait for the next tick). Kicks go into a channel with a buffer of one, so
+any number of kicks while an RPC is in flight collapse into a single
+follow-up RPC that carries everything new.
+
+The first version sent `AppendEntries` only on the 75ms heartbeat tick,
+so every command waited up to a full heartbeat before it was even sent,
+and followers learned about commits one tick later again.
+`BenchmarkCommitLatency` (Submit until the leader applies, 3 nodes,
+1-10ms simulated link delay) measured 75ms per command before and 17ms
+after. The remaining time is the network round trip, plus waiting for an
+in-flight heartbeat when a command arrives mid-RPC; pipelining several
+RPCs per peer would remove the second part at the cost of handling
+out-of-order replies.
+
 ### Generous, test-environment-tuned election timeouts
 
 `minElectionTimeout = 300ms`, `electionTimeoutFuzz = 300ms`, and
@@ -174,12 +185,12 @@ Secondary changes that would matter:
   the transition) is the standard mechanism, and it interacts directly
   with the commit rule already implemented in `advanceCommitIndexLocked`,
   so it isn't a drop-in addition.
-- **Batching multiple submitted commands into one `AppendEntries` RPC**
-  (currently each `heartbeatLoop` tick sends whatever's in the log suffix,
-  which already batches opportunistically, but there's no explicit
-  "wait briefly to accumulate a batch" policy) would matter once request
-  rate is high enough that per-RPC overhead (not bandwidth) becomes the
-  bottleneck.
+- **Pipelining and explicit batching.** Each replicator already batches
+  whatever accumulated while its previous RPC was in flight, but it never
+  has more than one RPC outstanding per peer. At high request rates over
+  a real network, pipelining (several in-flight RPCs, with replies
+  matched to the `nextIndex` they were sent for) would matter more than
+  any batching policy.
 - **Pre-Vote** stops being a nice-to-have and starts mattering operationally
   at scale: in a larger or more partition-prone deployment, a server that
   spuriously disrupts the real leader on every reconnect (per the
@@ -188,28 +199,24 @@ Secondary changes that would matter:
 
 ## What I'd do differently now
 
-The most informative commit in this repo's history is `9d083b5`, "Remove
-toy scaffold, rebuild module for a real Raft implementation" — it sits
-between the very first commit (`ecc46bc`, "initial implementation") and
-everything that follows, and its message states plainly that whatever was
-first built was discarded rather than iterated on. The honest retrospective
-here isn't about a specific bug (there is no "fix:" commit in this
-history the way there is in `minilsm` — the discipline of building the
-`Persister`/`Network` seams first, in their own commits, *before* writing
-`raft.go` itself, and then validating the result immediately with a
-dedicated cluster test harness commit (`0be3d4f`, right after `raft.go`
-itself) seems to have avoided the class of bug that would otherwise show
-up as a later fix). The real lesson is upstream of any individual bug: the
-first attempt was good enough to recognize as not good enough, and the
-decision to rebuild rather than patch is the kind of judgment call that's
-easy to get wrong in the other direction (sunk-cost patching a design
-that fundamentally can't support the safety properties being tested). If
-I were doing this again, I'd try to get to that "is this scaffold even the
-right shape" judgment earlier — before writing any RPC handlers at all —
-by writing the hardest safety test (`TestNetworkPartitionSplitBrain`, the
-headline test that's still the one doing the most work in this suite)
-*before* the implementation it's meant to validate, so a wrong foundation
-fails fast against it rather than accumulating code on top of it first.
+The whole suite passed while a real safety bug was in the code. A follower
+advanced its commit index to `min(leaderCommit, last log index)` instead
+of Figure 2's `min(leaderCommit, index of last new entry)`. If a follower
+held a stale entry from an older term just past the prefix that the
+leader's `AppendEntries` had verified, a heartbeat with a higher
+`leaderCommit` would commit that stale entry, and two servers could apply
+different commands at the same index.
+
+None of the scenario tests could reach that state on purpose, and the
+randomized chaos test did not hit it either in repeated runs. What caught
+it was reading the receiver rules in Figure 2 line by line against
+`AppendEntries`, and what now pins it is
+`TestFollowerCommitIgnoresUnverifiedSuffix`, a unit test that builds the
+exact log state and calls the handler directly. The lesson: end-to-end
+fault injection is necessary but not sufficient. Each rule in Figure 2
+deserves its own small test that constructs the state the rule exists
+for, because the dangerous states are often too rare for random
+schedules to find.
 
 ## Failure modes
 
