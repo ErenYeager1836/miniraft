@@ -33,3 +33,28 @@ jobs:
 
       - name: Test (race detector)
         run: go test ./... -race -timeout 300s -v
+
+  chaos:
+    # Runs the randomized fault-injection test several more times with
+    # fresh seeds. A failing run prints its seed; replay it locally with
+    # MINIRAFT_CHAOS_SEED=<seed> go test ./raft -run TestChaos -race -v
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          check-latest: true
+      - name: Chaos test x5 (race detector)
+        run: go test ./raft -race -run TestChaos -count 5 -timeout 600s -v
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          check-latest: true
+      - name: Commit latency benchmark
+        run: go test ./raft -run XXX -bench CommitLatency -benchtime 100x -count 3
